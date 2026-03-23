@@ -30,7 +30,7 @@ TEMP_COLOR = "#f4a261"
 
 def apply_theme(theme_path):
     if not os.path.exists(theme_path):
-        print(f"Theme '{theme_path}' doesn't exist.")
+        print(f"主题 '{theme_path}' 不存在")
         return False
     try:
         key_path = r"Software\Microsoft\Windows\CurrentVersion\Themes"
@@ -47,24 +47,24 @@ $uxtheme::SetSystemVisualStyle("{theme_path}", $null, $null, 0)'''
         
         result = subprocess.run(["powershell", "-Command", command], capture_output=True, text=True)
         if result.returncode == 0:
-            print(f"Theme '{theme_path}' applied succesfully.")
+            print(f"主题 '{theme_path}' 应用成功")
             return True
         else:
-            print(f"Error applying theme: {result.stderr}")
+            print(f"应用主题时出错: {result.stderr}")
             
             command = f'start-process -filepath "{theme_path}"; timeout /t 02; taskkill /im systemsettings.exe /f'
             subprocess.run(["powershell", "-Command", command], check=True)
             return True
             
     except Exception as e:
-        print(f"Error applying theme: {e}")
+        print(f"应用主题时出错: {e}")
 
         try:
             command = f'start-process -filepath "{theme_path}"; timeout /t 02; taskkill /im systemsettings.exe /f'
             subprocess.run(["powershell", "-Command", command], check=True)
             return True
         except Exception as e2:
-            print(f"Fallback also failed: {e2}")
+            print(f"备用方案也失败了: {e2}")
             return False
 
 def get_current_theme_path():
@@ -74,10 +74,238 @@ def get_current_theme_path():
         winreg.CloseKey(key)
         return current_theme
     except Exception as e:
-        print("Error reading log: ", e)
+        print("读取日志时出错: ", e)
         return None
 
 os.makedirs(basePath, exist_ok=True)
+
+# ============================================================
+# 功能1：桌面图标隐藏/显示功能
+# 通过修改注册表控制桌面图标的显示与隐藏
+# ============================================================
+
+def is_desktop_icons_hidden():
+    """
+    检查桌面图标是否处于隐藏状态
+    返回: True 表示已隐藏，False 表示已显示
+    """
+    try:
+        key_path = r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced"
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key_path, 0, winreg.KEY_READ) as key:
+            value, _ = winreg.QueryValueEx(key, "HideIcons")
+            return value == 1
+    except Exception as e:
+        print(f"检查桌面图标状态时出错: {e}")
+        return False
+
+def set_desktop_icons_visibility(hide: bool):
+    """
+    设置桌面图标的显示或隐藏
+    参数: hide - True 表示隐藏图标，False 表示显示图标
+    返回: 操作是否成功
+    """
+    try:
+        key_path = r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced"
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key_path, 0, winreg.KEY_WRITE) as key:
+            winreg.SetValueEx(key, "HideIcons", 0, winreg.REG_DWORD, 1 if hide else 0)
+        
+        # 刷新桌面以使更改生效（无需重启资源管理器）
+        refresh_desktop()
+        return True
+    except Exception as e:
+        print(f"设置桌面图标可见性时出错: {e}")
+        return False
+
+def refresh_desktop():
+    """
+    刷新桌面以使注册表更改生效
+    使用 SendMessage 广播 WM_SETTINGCHANGE 消息
+    """
+    import ctypes
+    from ctypes import wintypes
+    
+    # 定义必要的 Windows API 常量和函数
+    HWND_BROADCAST = 0xFFFF
+    WM_SETTINGCHANGE = 0x001A
+    SMTO_ABORTIFHUNG = 0x0002
+    
+    user32 = ctypes.windll.user32
+    
+    # 发送 WM_SETTINGCHANGE 消息通知系统设置已更改
+    # 这会使桌面刷新并应用新的图标可见性设置
+    result = user32.SendMessageTimeoutW(
+        HWND_BROADCAST,
+        WM_SETTINGCHANGE,
+        0,
+        "Shell",
+        SMTO_ABORTIFHUNG,
+        5000,  # 超时时间（毫秒）
+        None
+    )
+    
+    # 额外调用一次以确保桌面窗口刷新
+    # 找到桌面窗口并发送重绘消息
+    hwnd_desktop = user32.FindWindowW("Progman", "Program Manager")
+    if hwnd_desktop:
+        user32.PostMessageW(hwnd_desktop, 0x001A, 0, 0)  # WM_SETTINGCHANGE
+
+def hide_desktop_icons():
+    """
+    隐藏桌面图标（托盘菜单调用）
+    """
+    if is_desktop_icons_hidden():
+        create_toast_notification("桌面图标已经处于隐藏状态")
+        return
+    
+    if set_desktop_icons_visibility(True):
+        create_toast_notification("桌面图标已隐藏")
+        updateTrayIcon()
+    else:
+        create_toast_notification("隐藏桌面图标失败")
+
+def show_desktop_icons():
+    """
+    显示桌面图标（托盘菜单调用）
+    """
+    if not is_desktop_icons_hidden():
+        create_toast_notification("桌面图标已经处于显示状态")
+        return
+    
+    if set_desktop_icons_visibility(False):
+        create_toast_notification("桌面图标已显示")
+        updateTrayIcon()
+    else:
+        create_toast_notification("显示桌面图标失败")
+
+# ============================================================
+# 功能2：配置备注编辑功能
+# 为每个配置文件添加备注说明
+# ============================================================
+
+def get_profile_note(profile: str) -> str:
+    """
+    获取指定配置文件的备注内容
+    参数: profile - 配置文件名称
+    返回: 备注文本，如果没有备注则返回空字符串
+    """
+    note_file = f"{basePath}/{profile}_note.txt"
+    try:
+        if os.path.exists(note_file):
+            with open(note_file, "r", encoding="utf-8") as f:
+                return f.read().strip()
+    except Exception as e:
+        print(f"读取配置备注时出错: {e}")
+    return ""
+
+def save_profile_note(profile: str, note: str):
+    """
+    保存配置文件的备注内容
+    参数: 
+        profile - 配置文件名称
+        note - 备注文本（最多100字）
+    """
+    # 限制备注长度为100字
+    note = note[:100] if len(note) > 100 else note
+    note_file = f"{basePath}/{profile}_note.txt"
+    try:
+        with open(note_file, "w", encoding="utf-8") as f:
+            f.write(note)
+        return True
+    except Exception as e:
+        print(f"保存配置备注时出错: {e}")
+        return False
+
+def edit_profile_note_ui(profile: str = None):
+    """
+    打开备注编辑界面
+    参数: profile - 要编辑备注的配置文件名称，如果为None则使用当前活动配置
+    """
+    if profile is None:
+        profile = get_active_profile()
+    
+    # 创建备注编辑窗口
+    note_window = ctk.CTkToplevel()
+    note_window.attributes("-topmost", True)
+    note_window.title("编辑配置备注")
+    note_window.geometry("400x200")
+    note_window.resizable(False, False)
+    
+    # 居中显示窗口
+    note_window.update_idletasks()
+    screen_width = note_window.winfo_screenwidth()
+    screen_height = note_window.winfo_screenheight()
+    x = (screen_width - 400) // 2
+    y = (screen_height - 200) // 2
+    note_window.geometry(f"400x200+{x}+{y}")
+    
+    # 配置名称标签
+    ctk.CTkLabel(
+        note_window, 
+        text=f"配置文件: {profile}", 
+        font=ctk.CTkFont(size=14, weight="bold")
+    ).pack(pady=(15, 5))
+    
+    # 提示标签
+    ctk.CTkLabel(
+        note_window, 
+        text="请输入备注内容（最多100字）:", 
+        font=ctk.CTkFont(size=12)
+    ).pack(pady=(0, 5))
+    
+    # 获取现有备注
+    current_note = get_profile_note(profile)
+    
+    # 输入框
+    note_entry = ctk.CTkEntry(note_window, width=350, height=35)
+    note_entry.insert(0, current_note)
+    note_entry.pack(pady=5)
+    
+    # 字数统计标签
+    char_count_label = ctk.CTkLabel(
+        note_window, 
+        text=f"已输入: {len(current_note)}/100 字", 
+        font=ctk.CTkFont(size=10),
+        text_color="gray"
+    )
+    char_count_label.pack()
+    
+    # 更新字数统计的回调函数
+    def update_char_count(event=None):
+        current_text = note_entry.get()
+        char_count_label.configure(text=f"已输入: {len(current_text)}/100 字")
+    
+    note_entry.bind("<KeyRelease>", update_char_count)
+    
+    # 保存按钮的回调函数
+    def save_note():
+        note_text = note_entry.get().strip()
+        if save_profile_note(profile, note_text):
+            create_toast_notification(f"配置 '{profile}' 的备注已保存")
+            note_window.destroy()
+        else:
+            messagebox.showerror("错误", "保存备注失败")
+    
+    # 按钮框架
+    button_frame = ctk.CTkFrame(note_window, fg_color="transparent")
+    button_frame.pack(pady=10)
+    
+    # 保存按钮
+    ctk.CTkButton(
+        button_frame, 
+        text="保存", 
+        command=save_note,
+        fg_color=SUCCESS_COLOR,
+        width=100
+    ).pack(side="left", padx=10)
+    
+    # 取消按钮
+    ctk.CTkButton(
+        button_frame, 
+        text="取消", 
+        command=note_window.destroy,
+        fg_color=DANGER_COLOR,
+        width=100
+    ).pack(side="left", padx=10)
 
 # Profile management functions
 
@@ -166,39 +394,39 @@ def save_layout(profile=""):
         print(profileConfigurationFilePath)
 
     except Exception as e:
-        print(f"Error saving theme: {e}")
+        print(f"保存主题时出错: {e}")
 
     ######################## 
     # get the icons layout file from the registry
     if profile == "":
         profile = profile_var.get()
     file_path = f'{basePath}/{profile}.reg'
-    print("Saving the registry...")
+    print("正在保存注册表...")
     command = f'reg export "HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\Shell\\Bags\\1\\Desktop" "{file_path}" /y'
     os.system(command)
-    create_toast_notification(f"Layout saved for {profile}")
+    create_toast_notification(f"配置 '{profile}' 布局已保存")
 
 def update_desktop_registry(new_desktop):
     key_path = r"Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders"
     try:
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key_path, 0, winreg.KEY_SET_VALUE) as key:
             winreg.SetValueEx(key, "Desktop", 0, winreg.REG_EXPAND_SZ, new_desktop.replace('/', "\\"))
-            print("Registry updated successfully.")
+            print("注册表更新成功")
             return True
     except Exception as e:
-        print(f"Error updating registry: {e}")
+        print(f"更新注册表时出错: {e}")
         return False
 
 
 def restore_layout():
-    """ restore the layout of the seleted profile """
+    """恢复所选配置的布局"""
     profile = profile_var.get()
     file_path = f'{basePath}/{profile}.reg'
     desktop_path_file = f"{basePath}/{profile}_desktop.txt"
     print(desktop_path_file)
     
     if os.path.exists(file_path):
-        print("Registry import...")
+        print("正在导入注册表...")
         os.system(f'reg import "{file_path}"')
         
         if os.path.exists(desktop_path_file):
@@ -209,15 +437,15 @@ def restore_layout():
             
         if update_desktop_registry(new_desktop):
             restart_explorer()
-            create_toast_notification(f"Arrangement restored for {profile}")
+            create_toast_notification(f"配置 '{profile}' 布局已恢复")
         else:
-            messagebox.showwarning("Error", "Unable to update registry.")
+            messagebox.showwarning("错误", "无法更新注册表")
     else:
-        messagebox.showwarning("Error", f"No arrangements saved for {profile}")
+        messagebox.showwarning("错误", f"配置 '{profile}' 没有保存的布局")
 
 def restart_explorer():
     if 'status_label' in globals():
-        status_label.configure(text="Explorer restarting in progress...")
+        status_label.configure(text="资源管理器正在重启...")
         root.update()
     
     os.system("taskkill /f /im explorer.exe")
@@ -225,25 +453,25 @@ def restart_explorer():
     os.system("start explorer.exe")
     
     if 'status_label' in globals():
-        status_label.configure(text="Explorer restarted successfully")
+        status_label.configure(text="资源管理器重启成功")
         root.after(3000, lambda: status_label.configure(text=""))
 
 def create_profile():
     nuovo_profilo = profile_entry.get().strip() # new profile name
     if not nuovo_profilo:
-        messagebox.showwarning("Error", "Enter a name for the profile")
+        messagebox.showwarning("错误", "请输入配置名称")
         return
         
     if nuovo_profilo == "temp":
-        messagebox.showwarning("Reserved name", "'temp' is a name reserved for the temporary profile. Choose another name.")
+        messagebox.showwarning("保留名称", "'temp' 是临时配置的保留名称，请选择其他名称")
         return
         
     if nuovo_profilo in get_profiles(): # check if the name is already used
-        result = messagebox.askyesno("Existing profile", f"Profile '{nuovo_profilo}' already exists. Do you want to overwrite it?")
+        result = messagebox.askyesno("配置已存在", f"配置 '{nuovo_profilo}' 已存在，是否覆盖？")
         if not result:
             return
     
-    desktop_path = filedialog.askdirectory(title="Select the Desktop folder for this profile") or defaultDesktop
+    desktop_path = filedialog.askdirectory(title="选择此配置的桌面文件夹") or defaultDesktop
 
     with open(f"{basePath}/{nuovo_profilo}.reg", "w") as f:
         f.write("")  # Create a empty file
@@ -260,7 +488,7 @@ def create_profile():
     update_profiles()
     profile_var.set(nuovo_profilo)
     change_profile(nuovo_profilo)
-    create_toast_notification(f"Profile '{nuovo_profilo}' created succesfly!")
+    create_toast_notification(f"配置 '{nuovo_profilo}' 创建成功！")
     profile_entry.delete(0, 'end') 
     updateTrayIcon()
 
@@ -312,12 +540,12 @@ def create_profile_ui(duration=30):
     canvas.bind("<Enter>", on_enter)
     canvas.bind("<Leave>", on_leave)
 
-    ctk.CTkLabel(create_profile_w, text="create profile", font=ctk.CTkFont(size=14), text_color="white").pack(expand=True)
+    ctk.CTkLabel(create_profile_w, text="创建配置", font=ctk.CTkFont(size=14), text_color="white").pack(expand=True)
     profileName = tk.Entry(create_profile_w, bg="#6aa2d3", border=0)
     profileName.pack(expand=True)
     ctk.CTkButton(
         create_profile_w,
-        text="create profile",
+        text="创建配置",
         border_color="white",
         border_width=2,
         fg_color=ACCENT_COLOR,
@@ -337,19 +565,19 @@ def create_profile_from_tray(profileName, ui):
     ui.destroy()
     new_profile = profileName
     if not new_profile:
-        messagebox.showwarning("Error", "Insert a name for the profile")
+        messagebox.showwarning("错误", "请输入配置名称")
         return
         
     if new_profile == "temp":
-        messagebox.showwarning("Reserved name", "'temp' is a name reserved for the temporary profile. Choose another name.")
+        messagebox.showwarning("保留名称", "'temp' 是临时配置的保留名称，请选择其他名称")
         return
         
     if new_profile in get_profiles():
-        result = messagebox.askyesno("Existing Profile", f"The profile '{new_profile}' already exists. Do you want to overwrite it?")
+        result = messagebox.askyesno("配置已存在", f"配置 '{new_profile}' 已存在，是否覆盖？")
         if not result:
             return
     
-    desktop_path = filedialog.askdirectory(title="Select the Desktop folder for this profile") or defaultDesktop
+    desktop_path = filedialog.askdirectory(title="选择此配置的桌面文件夹") or defaultDesktop
 
     with open(f"{basePath}/{new_profile}.reg", "w") as f:
         f.write("")  # Create an empty file
@@ -364,14 +592,14 @@ def create_profile_from_tray(profileName, ui):
 
     update_profiles()
     change_profile(new_profile)
-    create_toast_notification(f"Profile '{new_profile}' successfully created!")
+    create_toast_notification(f"配置 '{new_profile}' 创建成功！")
     updateTrayIcon()
 
 def updateTrayIcon():
     try:
         tray_icon.menu = create_tray_menu()
     except Exception as e:
-        print(f"Error updating tray icon: {e}")
+        print(f"更新托盘图标时出错: {e}")
 
 def load_profile():
 
@@ -394,7 +622,7 @@ def load_profile():
     if themePath and os.path.exists(themePath):
         apply_theme(themePath)
     
-    status_label.configure(text=f"Profile '{profile}' loaded correctly!")
+    status_label.configure(text=f"配置 '{profile}' 加载成功！")
     root.after(3000, lambda: status_label.configure(text=""))
     updateTrayIcon()
 
@@ -402,19 +630,19 @@ def delete_profile():
 
     profile_to_delete = profile_var.get()
     if profile_to_delete == "default":
-        messagebox.showwarning("Error", "You can't delete the default profile!")
+        messagebox.showwarning("错误", "无法删除默认配置！")
         return
         
     if profile_to_delete == "temp":
-        messagebox.showwarning("Error", "You can't delete the temporary profile! It will be deleted when you load another profile.")
+        messagebox.showwarning("错误", "无法删除临时配置！加载其他配置时会自动删除")
         return
     
     if profile_to_delete == get_active_profile():
-        result = messagebox.askyesno("Attention", "You are about to delete the active profile. Continue?")
+        result = messagebox.askyesno("注意", "您即将删除当前活动的配置，是否继续？")
         if not result:
             return
     
-    result = messagebox.askyesno("Confirm", f"Are you sure you want to delete the profile '{profile_to_delete}'?")
+    result = messagebox.askyesno("确认", f"确定要删除配置 '{profile_to_delete}' 吗？")
     if not result:
         return
 
@@ -423,23 +651,31 @@ def delete_profile():
         os.remove(f"{basePath}/{profile_to_delete}_desktop.txt")
         if os.path.exists(f"{basePath}/{profile_to_delete}.theme"):
             os.remove(f"{basePath}/{profile_to_delete}.theme")
+        # 删除备注文件（如果存在）
+        if os.path.exists(f"{basePath}/{profile_to_delete}_note.txt"):
+            os.remove(f"{basePath}/{profile_to_delete}_note.txt")
     except FileNotFoundError as e:
-        print(f"File not found during deletion: {e}")
+        print(f"删除时文件未找到: {e}")
     
     # Se il profilo eliminato era quello attivo, passa a default
     if profile_to_delete == get_active_profile():
         set_active_profile("default")
     
     update_profiles()
-    create_toast_notification(f"Profile '{profile_to_delete}' deleted!")
+    create_toast_notification(f"配置 '{profile_to_delete}' 已删除！")
     updateTrayIcon()
 
 def rename_profile(profile, newName, ui):
     ui.destroy()
+    # 先处理新名称中的空格
+    safe_name = newName.replace(" ", "_")
     try:
-        os.rename(f"{basePath}/{profile}.reg", f"{basePath}/{newName.replace(" ", "_")}.reg")
-        os.rename(f"{basePath}/{profile}_desktop.txt", f"{basePath}/{newName.replace(" ", "_")}_desktop.txt")
-        os.rename(f"{basePath}/{profile}.theme", f"{basePath}/{newName.replace(" ", "_")}.theme")
+        os.rename(f"{basePath}/{profile}.reg", f"{basePath}/{safe_name}.reg")
+        os.rename(f"{basePath}/{profile}_desktop.txt", f"{basePath}/{safe_name}_desktop.txt")
+        os.rename(f"{basePath}/{profile}.theme", f"{basePath}/{safe_name}.theme")
+        # 重命名备注文件（如果存在）
+        if os.path.exists(f"{basePath}/{profile}_note.txt"):
+            os.rename(f"{basePath}/{profile}_note.txt", f"{basePath}/{safe_name}_note.txt")
     except Exception as e:
         print(e)
     updateTrayIcon()
@@ -454,7 +690,7 @@ def rename_profile(profile, newName, ui):
         data[newName] = data[profile]
         del data[profile]      
     else:
-        print(f"Profile '{profile}' not found.")
+        print(f"配置 '{profile}' 未找到")
 
     # Save the JSON
     with open("profiles.json", "w") as f:
@@ -509,12 +745,12 @@ def rename_profile_ui(duration=30, profile=""):
     canvas.bind("<Enter>", on_enter)
     canvas.bind("<Leave>", on_leave)
 
-    ctk.CTkLabel(create_profile_w, text=f"rename profile {profile}", font=ctk.CTkFont(size=14), text_color="white").pack(expand=True)
+    ctk.CTkLabel(create_profile_w, text=f"重命名配置 {profile}", font=ctk.CTkFont(size=14), text_color="white").pack(expand=True)
     profileName = tk.Entry(create_profile_w, bg="#6aa2d3", border=0)
     profileName.pack(expand=True)
     ctk.CTkButton(
         create_profile_w,
-        text="rename profile",
+        text="重命名配置",
         border_color="white",
         border_width=2,
         fg_color=ACCENT_COLOR,
@@ -532,19 +768,19 @@ def rename_profile_ui(duration=30, profile=""):
 def delete_specific_profile(profile):
     profile_to_delete = profile
     if profile_to_delete == "default":
-        messagebox.showwarning("Error", "You can't delete the default profile!")
+        messagebox.showwarning("错误", "无法删除默认配置！")
         return
         
     if profile_to_delete == "temp":
-        messagebox.showwarning("Error", "You can't delete the temporary profile!")
+        messagebox.showwarning("错误", "无法删除临时配置！")
         return
     
     if profile_to_delete == get_active_profile():
-        result = messagebox.askyesno("Attention", "You are about to delete the active profile. Continue?")
+        result = messagebox.askyesno("注意", "您即将删除当前活动的配置，是否继续？")
         if not result:
             return
     
-    result = messagebox.askyesno("Confirm", f"Are you sure you want to delete the profile '{profile_to_delete}'?")
+    result = messagebox.askyesno("确认", f"确定要删除配置 '{profile_to_delete}' 吗？")
     if not result:
         return
 
@@ -553,15 +789,18 @@ def delete_specific_profile(profile):
         os.remove(f"{basePath}/{profile_to_delete}_desktop.txt")
         if os.path.exists(f"{basePath}/{profile_to_delete}.theme"):
             os.remove(f"{basePath}/{profile_to_delete}.theme")
+        # 删除备注文件（如果存在）
+        if os.path.exists(f"{basePath}/{profile_to_delete}_note.txt"):
+            os.remove(f"{basePath}/{profile_to_delete}_note.txt")
     except FileNotFoundError as e:
-        print(f"File not found during deletion: {e}")
+        print(f"删除时文件未找到: {e}")
     
     # if the deleted profile was the active one, switch to default profile
     if profile_to_delete == get_active_profile():
         set_active_profile("default")
     
     update_profiles()
-    create_toast_notification(f"Profile '{profile_to_delete}' deleted!")
+    create_toast_notification(f"配置 '{profile_to_delete}' 已删除！")
     updateTrayIcon()
 
 
@@ -612,7 +851,7 @@ def change_profile(profile): # update the interface when a profile is selected
     profile_var.set(profile)
     
     # update the label with the selected profile
-    profile_label.configure(text=f"Profile: {profile}")
+    profile_label.configure(text=f"配置: {profile}")
     
     # load the profile information
     try:
@@ -623,7 +862,7 @@ def change_profile(profile): # update the interface when a profile is selected
                 with open(desktop_path_file, "r") as f:
                     desktop_path = f.readline().strip()
         
-        info_label.configure(text=f"Desktop Folder: {desktop_path}")
+        info_label.configure(text=f"桌面文件夹: {desktop_path}")
         
         # disable the delete button for default and temp profiles
         if profile in ["default", "temp"]:
@@ -632,14 +871,14 @@ def change_profile(profile): # update the interface when a profile is selected
             delete_button.configure(state="normal")
         
         if profile == "temp":
-            temp_label.configure(text="Active temporary profile")
+            temp_label.configure(text="当前使用临时配置")
             temp_label.pack(before=info_label, pady=5)
         else:
             temp_label.pack_forget()
             
     except Exception as e:
-        print(f"Error loading profile information: {e}")
-        info_label.configure(text="Unable to load profile information")
+        print(f"加载配置信息时出错: {e}")
+        info_label.configure(text="无法加载配置信息")
     updateTrayIcon()
 
 def open_temporary_desktop(folder_path=None):
@@ -664,7 +903,7 @@ def open_temporary_desktop(folder_path=None):
     # Update the registry
     if update_desktop_registry(desktop_path):
         restart_explorer()
-        create_toast_notification(f"Temporary desktop activated: {os.path.basename(desktop_path)}")
+        create_toast_notification(f"临时桌面已激活: {os.path.basename(desktop_path)}")
         
         # update the interface 
         if 'root' in globals():
@@ -672,9 +911,9 @@ def open_temporary_desktop(folder_path=None):
             change_profile("temp")
     else:
         if 'messagebox' in globals():
-            messagebox.showerror("Error", "Unable to update system registry")
+            messagebox.showerror("错误", "无法更新系统注册表")
         else:
-            print("Error: Unable to update system registry")
+            print("错误: 无法更新系统注册表")
 
 def reset_desktop_to_default():
     # save the current layout
@@ -687,20 +926,20 @@ def reset_desktop_to_default():
     # Update the registry
     if update_desktop_registry(defaultDesktop):
         restart_explorer()
-        create_toast_notification("Default desktop restored")
+        create_toast_notification("默认桌面已恢复")
         
         # update the interface
         update_profiles()
         change_profile("default")
     else:
-        messagebox.showerror("Error", "Unable to update system registry")
+        messagebox.showerror("错误", "无法更新系统注册表")
 
 def check_temp_profile(): # check if a temporary profile is active at startup
     if os.path.exists(tempMarkerFile):
         result = messagebox.askyesno(
-            "Temporary profile detected", 
-            "A temporary profile active since the last session was detected.\n"
-            "Do you want to restore the default profile?"
+            "检测到临时配置", 
+            "检测到上次会话中活动的临时配置。\n"
+            "是否恢复默认配置？"
         )
         if result:
             os.remove(tempMarkerFile)
@@ -731,10 +970,10 @@ def create_tray_menu():
 
     menu_items = []
 
-    menu_items.append(pystray.MenuItem(f"Active profile: {active_profile}", None, enabled=False))
-    menu_items.append(pystray.MenuItem("Open Manager", show_window))
+    menu_items.append(pystray.MenuItem(f"当前配置: {active_profile}", None, enabled=False))
+    menu_items.append(pystray.MenuItem("打开管理器", show_window))
     menu_items.append(pystray.Menu.SEPARATOR)
-    menu_items.append(pystray.MenuItem("Create Profile", create_profile_ui))
+    menu_items.append(pystray.MenuItem("创建配置", create_profile_ui))
     # "change profile"  button with the list of profiles
     profile_items = []
     for profile in profiles:
@@ -762,7 +1001,7 @@ def create_tray_menu():
                         
                     if update_desktop_registry(new_desktop):
                         restart_explorer()
-                        create_toast_notification(f"Profile '{p}' loaded")
+                        create_toast_notification(f"配置 '{p}' 已加载")
                         
                         # reload the tray icon menu for show the changes
                         tray_icon.menu = create_tray_menu()
@@ -794,10 +1033,17 @@ def create_tray_menu():
                         os.startfile(new_desktop)
             return openFolder
         
-        optionProfile = [pystray.MenuItem("load", create_profile_switcher(profile)), 
-                         pystray.MenuItem("delete", eliminaProfile(profile)), 
-                         pystray.MenuItem("rename", rinominaProfile(profile)), 
-                         pystray.MenuItem("open profile folder",goToDir(profile))]
+        # 为每个配置添加备注编辑功能
+        def editNote(profile):
+            def edit():
+                edit_profile_note_ui(profile)
+            return edit
+        
+        optionProfile = [pystray.MenuItem("加载", create_profile_switcher(profile)), 
+                         pystray.MenuItem("删除", eliminaProfile(profile)), 
+                         pystray.MenuItem("重命名", rinominaProfile(profile)), 
+                         pystray.MenuItem("打开配置文件夹", goToDir(profile)),
+                         pystray.MenuItem("编辑备注", editNote(profile))]
 
         profile_items.append(pystray.MenuItem(
             profile, 
@@ -806,12 +1052,20 @@ def create_tray_menu():
             radio=True
         ))
     
-    menu_items.append(pystray.MenuItem("Profiles", pystray.Menu(*profile_items)))
+    menu_items.append(pystray.MenuItem("配置列表", pystray.Menu(*profile_items)))
     menu_items.append(pystray.Menu.SEPARATOR)
-    menu_items.append(pystray.MenuItem("Temporary Desktop", lambda: (show_window(), open_temporary_desktop())))
-    #menu_items.append(pystray.MenuItem("Restore Default Desktop", lambda: (reset_desktop_to_default(), tray_icon.menu = create_tray_menu()))) 
+    
+    # 桌面图标显示/隐藏功能菜单项
+    icons_hidden = is_desktop_icons_hidden()
+    if icons_hidden:
+        menu_items.append(pystray.MenuItem("显示桌面图标", show_desktop_icons))
+    else:
+        menu_items.append(pystray.MenuItem("隐藏桌面图标", hide_desktop_icons))
+    
     menu_items.append(pystray.Menu.SEPARATOR)
-    menu_items.append(pystray.MenuItem("exit", exit_app))
+    menu_items.append(pystray.MenuItem("临时桌面", lambda: (show_window(), open_temporary_desktop())))
+    menu_items.append(pystray.Menu.SEPARATOR)
+    menu_items.append(pystray.MenuItem("退出", exit_app))
     
     return pystray.Menu(*menu_items)
 
@@ -821,14 +1075,14 @@ def setup_tray_icon():
     icon = pystray.Icon(
         "DesktopProfileManager",
         icon_image,
-        "Desktop Profile Manager",
+        "桌面配置管理器",
         menu=create_tray_menu()
     )
     return icon
 
 def minimize_to_tray():
     root.withdraw()  # hide the window
-    create_toast_notification("Desktop Profile Manager is still running in tray", duration=5)
+    create_toast_notification("桌面配置管理器仍在托盘中运行", duration=5)
 
 def clean_temp_profile(): # clean up the files of the temp profile
     temp_files = [
@@ -842,9 +1096,9 @@ def clean_temp_profile(): # clean up the files of the temp profile
         if os.path.exists(file_path):
             try:
                 os.remove(file_path)
-                print(f"Removed temporary file: {file_path}")
+                print(f"已删除临时文件: {file_path}")
             except Exception as e:
-                print(f"Error removing file {file_path}: {e}")
+                print(f"删除文件 {file_path} 时出错: {e}")
 
 def register_context_menu(): 
     # with this if you click with the right click 
@@ -855,32 +1109,32 @@ def register_context_menu():
         if getattr(sys, 'frozen', False):
             exe_path = sys.executable
             exe_path = os.path.abspath(exe_path)
-            print(f"Executable found: {exe_path}")
+            print(f"找到可执行文件: {exe_path}")
             
         else: # if it isn't compiled we need the script path
             # Python Script
             exe_path = sys.argv[0]
             exe_path = f'"{sys.executable}" "{os.path.abspath(exe_path)}"'
-            print(f"Script found: {exe_path}")
+            print(f"找到脚本文件: {exe_path}")
 
         # option for open a folder as a temp profile
         temp_key = winreg.CreateKey(winreg.HKEY_CLASSES_ROOT, r"Directory\shell\DPM_TempDesktop")
-        winreg.SetValueEx(temp_key, "", 0, winreg.REG_SZ, "Open as Temporary Desktop")
+        winreg.SetValueEx(temp_key, "", 0, winreg.REG_SZ, "作为临时桌面打开")
         winreg.SetValueEx(temp_key, "Icon", 0, winreg.REG_SZ, exe_path)
         temp_cmd_key = winreg.CreateKey(temp_key, "command")
         winreg.SetValueEx(temp_cmd_key, "", 0, winreg.REG_SZ, f'{exe_path} --temp "%1"')
         
         # option for create a new profile 
         new_key = winreg.CreateKey(winreg.HKEY_CLASSES_ROOT, r"Directory\shell\DPM_NewProfile")
-        winreg.SetValueEx(new_key, "", 0, winreg.REG_SZ, "Create desktop profile")
+        winreg.SetValueEx(new_key, "", 0, winreg.REG_SZ, "创建桌面配置")
         winreg.SetValueEx(new_key, "Icon", 0, winreg.REG_SZ, exe_path)
         new_cmd_key = winreg.CreateKey(new_key, "command")
         winreg.SetValueEx(new_cmd_key, "", 0, winreg.REG_SZ, f'{exe_path} --new "%1"')
         
-        print("Options successfully registered.")
+        print("右键菜单选项注册成功")
         return True
     except Exception as e:
-        print(f"Error registering context menu: {e}")
+        print(f"注册右键菜单时出错: {e}")
         return False
 
 def unregister_context_menu(): # remove the right click options
@@ -890,22 +1144,22 @@ def unregister_context_menu(): # remove the right click options
             winreg.DeleteKey(winreg.HKEY_CLASSES_ROOT, r"Directory\shell\DPM_TempDesktop\command")
             winreg.DeleteKey(winreg.HKEY_CLASSES_ROOT, r"Directory\shell\DPM_TempDesktop")
         except Exception as e:
-            print(f"Advice: {e}")
+            print(f"提示: {e}")
             
         try:
             winreg.DeleteKey(winreg.HKEY_CLASSES_ROOT, r"Directory\shell\DPM_NewProfile\command")
             winreg.DeleteKey(winreg.HKEY_CLASSES_ROOT, r"Directory\shell\DPM_NewProfile")
         except Exception as e:
-            print(f"Advice: {e}")
+            print(f"提示: {e}")
         
-        print("Options removed successfully.")
+        print("右键菜单选项已移除")
         return True
     except Exception as e:
-        print(f"Error removing context menu: {e}")
+        print(f"移除右键菜单时出错: {e}")
         return False
 
 def create_new_profile_from_folder(folder_path):
-    """Crea un nuovo profilo utilizzando la cartella specificata come desktop."""
+    """使用指定文件夹作为桌面创建新配置"""
     # get the folder name and set it as profile name
     folder_name = os.path.basename(folder_path)
     profile_name = f"{folder_name}_profile"
@@ -935,9 +1189,9 @@ def create_new_profile_from_folder(folder_path):
     # update the registry
     if update_desktop_registry(folder_path):
         restart_explorer()
-        create_toast_notification(f"New profile '{profile_name}' created and activated!")
+        create_toast_notification(f"新配置 '{profile_name}' 已创建并激活！")
     else:
-        print("Error: Unable to update registry")
+        print("错误: 无法更新注册表")
 
 def process_command_line():
     if len(sys.argv) > 1:
@@ -953,16 +1207,16 @@ def process_command_line():
             
         elif sys.argv[1] == "--register":
             if register_context_menu():
-                print("Context menu successfully registered.")
+                print("右键菜单注册成功")
             else:
-                print("Error registering context menu.")
+                print("注册右键菜单失败")
             sys.exit(0)
             
         elif sys.argv[1] == "--unregister":
             if unregister_context_menu():
-                print("Context menu removed successfully.")
+                print("右键菜单已移除")
             else:
-                print("Error removing context menu.")
+                print("移除右键菜单失败")
                 sys.exit(0)
 
 # check if there are commands at the start
@@ -978,7 +1232,7 @@ root.minsize(600, 400)
 try:
     root.iconbitmap("./icon.ico")
 except:
-    print("Icon file not found")
+    print("图标文件未找到")
 
 root.protocol("WM_DELETE_WINDOW", minimize_to_tray)
 
@@ -994,7 +1248,7 @@ main_frame.pack(fill="both", expand=True, padx=10, pady=10)
 header_frame = ctk.CTkFrame(main_frame, fg_color="transparent")
 header_frame.pack(fill="x", pady=(0, 10))
 
-title_label = ctk.CTkLabel(header_frame, text="Desktop Profile Manager", font=ctk.CTkFont(size=24, weight="bold"))
+title_label = ctk.CTkLabel(header_frame, text="桌面配置管理器", font=ctk.CTkFont(size=24, weight="bold"))
 title_label.pack(side="left", padx=10)
 
 """# Aggiungi pulsante per minimizzare nel tray
@@ -1009,7 +1263,7 @@ tray_button = ctk.CTkButton(
 tray_button.pack(side="right", padx=10)"""
 
 # Available Profiles
-profiles_label = ctk.CTkLabel(main_frame, text="Available profiles:", font=ctk.CTkFont(size=16))
+profiles_label = ctk.CTkLabel(main_frame, text="可用配置:", font=ctk.CTkFont(size=16))
 profiles_label.pack(anchor="w", padx=10, pady=(5, 0))
 
 profiles_container = ctk.CTkFrame(main_frame)
@@ -1025,7 +1279,7 @@ content_frame.pack(fill="both", expand=True, padx=10, pady=10)
 profile_label = ctk.CTkLabel(content_frame, text="", font=ctk.CTkFont(size=20, weight="bold"))
 profile_label.pack(pady=(10, 5))
 
-temp_label = ctk.CTkLabel(content_frame, text="Active temporary profile", 
+temp_label = ctk.CTkLabel(content_frame, text="当前使用临时配置", 
                          font=ctk.CTkFont(size=14), 
                          text_color=TEMP_COLOR)
 
@@ -1038,7 +1292,7 @@ action_frame.pack(pady=10, fill="x")
 
 load_button = ctk.CTkButton(
     action_frame, 
-    text="Upload Profile", 
+    text="加载配置", 
     command=load_profile,
     fg_color=PRIMARY_COLOR,
     hover_color=ACCENT_COLOR,
@@ -1050,7 +1304,7 @@ load_button.pack(side="left", padx=5)
 
 delete_button = ctk.CTkButton(
     action_frame, 
-    text="Delete Profile", 
+    text="删除配置", 
     command=delete_profile,
     fg_color=DANGER_COLOR,
     hover_color="#c1121f",
@@ -1061,7 +1315,7 @@ delete_button = ctk.CTkButton(
 delete_button.pack(side="left", padx=5)
 rinomina_button = ctk.CTkButton(
     action_frame, 
-    text="Rename Profile", 
+    text="重命名配置", 
     command=rename_profile_ui,
     fg_color="#b6a12b",
     hover_color="#c1121f",
@@ -1077,7 +1331,7 @@ temp_frame.pack(pady=10, fill="x")
 
 temp_button = ctk.CTkButton(
     temp_frame, 
-    text="Open Temporary Desktop", 
+    text="打开临时桌面", 
     command=open_temporary_desktop,
     fg_color=TEMP_COLOR,
     hover_color="#e76f51",
@@ -1089,7 +1343,7 @@ temp_button.pack(side="left", padx=5)
 
 default_button = ctk.CTkButton(
     temp_frame, 
-    text="Restore Default Desktop", 
+    text="恢复默认桌面", 
     command=reset_desktop_to_default,
     fg_color=SUCCESS_COLOR,
     hover_color="#1d7d74",
@@ -1103,13 +1357,13 @@ default_button.pack(side="left", padx=5)
 create_frame = ctk.CTkFrame(main_frame)
 create_frame.pack(fill="x", padx=10, pady=10)
 
-ctk.CTkLabel(create_frame, text="Create new profile:", font=ctk.CTkFont(size=16)).pack(side="left", padx=10)
+ctk.CTkLabel(create_frame, text="创建新配置:", font=ctk.CTkFont(size=16)).pack(side="left", padx=10)
 profile_entry = ctk.CTkEntry(create_frame, width=200)
 profile_entry.pack(side="left", padx=10)
 
 create_button = ctk.CTkButton(
     create_frame, 
-    text="Create Profile", 
+    text="创建配置", 
     command=create_profile,
     fg_color=SUCCESS_COLOR,
     hover_color="#1d7d74",
@@ -1135,7 +1389,7 @@ context_menu_frame = ctk.CTkFrame(main_frame)
 context_menu_frame.pack(fill="x", padx=10, pady=10)
 register_button = ctk.CTkButton(
     context_menu_frame, 
-    text="add right click shortcut", 
+    text="添加右键菜单快捷方式", 
     command=register_context_menu,
     fg_color=PRIMARY_COLOR,
     hover_color=ACCENT_COLOR,
@@ -1145,7 +1399,7 @@ register_button.pack(side="left", padx=10)
 
 unregister_button = ctk.CTkButton(
     context_menu_frame, 
-    text="remove shortcut", 
+    text="移除右键菜单快捷方式", 
     command=unregister_context_menu,
     fg_color=DANGER_COLOR,
     hover_color="#c1121f",
